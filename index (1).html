@@ -1,0 +1,325 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<title>Globos VR</title>
+<style>
+  html,body{margin:0;padding:0;background:#101830;color:#fff;font-family:sans-serif}
+  #menu{max-width:420px;margin:auto;padding:16px;text-align:center}
+  #prev{width:200px;height:200px;border-radius:50%;background:#223}
+  label{display:block;margin:10px 0}
+  input[type=range]{width:90%}
+  button{font-size:20px;padding:14px 28px;border:0;border-radius:30px;background:#ffb300;margin-top:10px}
+  canvas#juego{position:fixed;left:0;top:0;width:100vw;height:100vh;display:none;touch-action:none}
+</style>
+</head>
+<body>
+<div id="menu">
+  <h2>🎈 Globos VR</h2>
+  <canvas id="prev" width="256" height="256"></canvas>
+  <label>1. Elige la foto<br><input type="file" id="foto" accept="image/*"></label>
+  <label>Zoom<input type="range" id="zoom" min="1" max="6" step="0.05" value="1"></label>
+  <label>Mover ↔<input type="range" id="px" min="0" max="1" step="0.005" value="0.5"></label>
+  <label>Mover ↕<input type="range" id="py" min="0" max="1" step="0.005" value="0.5"></label>
+  <button id="jugar">▶ Jugar</button>
+  <p>Pon el celular horizontal en el visor mirando al frente. Gira la cabeza y el cuerpo: hay globos en 360°.</p>
+  <p id="estado">Comprobando sensor…</p>
+</div>
+<canvas id="juego"></canvas>
+
+<script>
+const $ = id => document.getElementById(id);
+const cv = $('juego'), g = cv.getContext('2d');
+const cara = $('prev'), cg = cara.getContext('2d');
+const TIEMPO_APUNTAR = 1.2;   // segundos para disparar
+const CANTIDAD = 10;          // globos alrededor (360°)
+const OJOS = 0.064;           // separación entre ojos
+let img = null;
+
+// ---------- Foto ----------
+function dibujarCara(){
+  cg.clearRect(0,0,256,256);
+  cg.save(); cg.beginPath(); cg.arc(128,128,126,0,7); cg.clip();
+  if(img){
+    const lado = Math.min(img.width,img.height) / $('zoom').value;
+    const sx = (img.width-lado) * $('px').value;
+    const sy = (img.height-lado) * $('py').value;
+    cg.drawImage(img,sx,sy,lado,lado,0,0,256,256);
+  }else{
+    cg.fillStyle='#ffd54f'; cg.fillRect(0,0,256,256);
+    cg.fillStyle='#333';
+    cg.beginPath(); cg.arc(90,100,16,0,7); cg.arc(166,100,16,0,7); cg.fill();
+    cg.lineWidth=12; cg.beginPath(); cg.arc(128,140,60,0.3,2.84); cg.stroke();
+  }
+  cg.restore();
+  cg.lineWidth=6; cg.strokeStyle='#fff';
+  cg.beginPath(); cg.arc(128,128,124,0,7); cg.stroke();
+}
+$('foto').onchange = e => {
+  const f = e.target.files[0]; if(!f) return;
+  const i = new Image();
+  i.onload = () => { img = i; dibujarCara(); };
+  i.src = URL.createObjectURL(f);
+};
+['zoom','px','py'].forEach(id => $(id).oninput = dibujarCara);
+dibujarCara();
+
+// ---------- Matemática 3D ----------
+const mul=(a,b)=>a.map(f=>[0,1,2].map(j=>f[0]*b[0][j]+f[1]*b[1][j]+f[2]*b[2][j]));
+const rx=t=>[[1,0,0],[0,Math.cos(t),-Math.sin(t)],[0,Math.sin(t),Math.cos(t)]];
+const ry=t=>[[Math.cos(t),0,Math.sin(t)],[0,1,0],[-Math.sin(t),0,Math.cos(t)]];
+const rz=t=>[[Math.cos(t),-Math.sin(t),0],[Math.sin(t),Math.cos(t),0],[0,0,1]];
+// mundo -> cámara (matriz transpuesta)
+const aCam=p=>[0,1,2].map(j=>R[0][j]*p[0]+R[1][j]*p[1]+R[2][j]*p[2]);
+
+let R = ry(0), sensor = null, yaw0 = null, dragX = 0, dragY = 0;
+const rad = Math.PI/180;
+let inicio = 0;
+const leer = e => { if(e.alpha !== null && e.beta !== null && e.gamma !== null) sensor = e; };
+addEventListener('deviceorientation', leer);
+// respaldo para algunos Android que solo envían el sensor "absoluto"
+let hayRelativo = false;
+addEventListener('deviceorientation', e => { if(e.alpha !== null) hayRelativo = true; });
+addEventListener('deviceorientationabsolute', e => { if(!hayRelativo) leer(e); });
+
+function aviso(){
+  if(sensor || performance.now()-inicio < 2000) return null;
+  if(!window.isSecureContext || location.protocol === 'content:' || location.protocol === 'file:')
+    return ['Sensor bloqueado:', 'abre el juego desde un enlace https'];
+  return ['No llega el sensor:', 'activa "Sensores de movimiento" en Chrome'];
+}
+
+function actualizarCamara(){
+  if(!sensor){ R = mul(ry(dragX), rx(dragY)); return; }
+  const ang = ((screen.orientation && screen.orientation.angle) ?? window.orientation ?? 0) * rad;
+  let m = mul(ry(sensor.alpha*rad), rx(sensor.beta*rad));
+  m = mul(m, rz(-sensor.gamma*rad));
+  m = mul(m, rx(-Math.PI/2));
+  m = mul(m, rz(-ang));
+  if(yaw0 === null) yaw0 = Math.atan2(-m[0][2]*-1, m[2][2]) ; // dirección inicial
+  R = mul(ry(-yaw0), m);
+}
+
+// Arrastrar con el dedo si no hay sensor
+let toque = null;
+cv.onpointerdown = e => {
+  const zona = innerHeight*0.14;
+  if(e.clientY < zona && e.clientX < innerHeight*0.25) return salir();
+  if(e.clientY < zona && e.clientX > innerWidth-zona) return void (tam = (tam+1)%TAMANOS.length);
+  toque = [e.clientX,e.clientY];
+};
+cv.onpointerup = () => toque = null;
+cv.onpointermove = e => {
+  if(!toque) return;
+  dragX += (e.clientX-toque[0])*0.004;
+  dragY = Math.max(-1.2,Math.min(1.2,dragY+(e.clientY-toque[1])*0.004));
+  toque = [e.clientX,e.clientY];
+};
+
+// ---------- Juego ----------
+const colores = ['#ff5252','#40c4ff','#69f0ae','#ffd740','#e040fb'];
+let globos = [], confeti = [], rayos = [], puntos = 0;
+let objetivo = null, carga = 0, antes = 0;
+
+function nuevoGlobo(a = Math.random()*Math.PI*2){
+  const d = 4+Math.random()*2.5;
+  return { x:Math.sin(a)*d, base:-0.5+Math.random()*2, y:0, z:-Math.cos(a)*d,
+           r:0.42, fase:Math.random()*7, color:colores[Math.random()*5|0] };
+}
+
+let audio;
+function sonido(){
+  if(!audio) return;
+  const o = audio.createOscillator(), v = audio.createGain(), t = audio.currentTime;
+  o.type='square';
+  o.frequency.setValueAtTime(700,t); o.frequency.exponentialRampToValueAtTime(80,t+0.2);
+  v.gain.setValueAtTime(0.2,t); v.gain.exponentialRampToValueAtTime(0.001,t+0.2);
+  o.connect(v); v.connect(audio.destination); o.start(t); o.stop(t+0.2);
+}
+
+function disparar(b){
+  puntos++; sonido();
+  rayos.push({t:0.18, fin:aCam([b.x,b.y,b.z])});
+  for(let i=0;i<40;i++) confeti.push({x:b.x,y:b.y,z:b.z,t:1,
+    vx:(Math.random()-.5)*4, vy:(Math.random()-.3)*4, vz:(Math.random()-.5)*4,
+    color:colores[i%5]});
+  globos[globos.indexOf(b)] = nuevoGlobo();   // aparece en cualquier dirección
+}
+
+function actualizar(dt,t){
+  globos.forEach(b => b.y = b.base + Math.sin(t+b.fase)*0.25);
+  let mejor = null, cerca = 1e9;
+  for(const b of globos){
+    const c = aCam([b.x,b.y,b.z]);
+    if(c[2] < 0 && Math.hypot(c[0],c[1]) < b.r && -c[2] < cerca){ mejor=b; cerca=-c[2]; }
+  }
+  if(mejor !== objetivo){ objetivo = mejor; carga = 0; }
+  if(objetivo){
+    carga += dt/TIEMPO_APUNTAR;
+    if(carga >= 1){ disparar(objetivo); objetivo = null; carga = 0; }
+  }
+  confeti.forEach(p => { p.t-=dt; p.vy-=3*dt; p.x+=p.vx*dt; p.y+=p.vy*dt; p.z+=p.vz*dt; });
+  confeti = confeti.filter(p => p.t>0);
+  rayos.forEach(r => r.t-=dt); rayos = rayos.filter(r => r.t>0);
+}
+
+// ---------- Dibujo ----------
+// ventana curva como la de los visores Cardboard
+function marco(cx,cy,m){
+  const a = m*0.886, b = m*1.114;
+  g.beginPath(); g.moveTo(cx-a,cy-a);
+  g.quadraticCurveTo(cx,cy-b, cx+a,cy-a);
+  g.quadraticCurveTo(cx+b,cy, cx+a,cy+a);
+  g.quadraticCurveTo(cx,cy+b, cx-a,cy+a);
+  g.quadraticCurveTo(cx-b,cy, cx-a,cy-a);
+  g.closePath();
+}
+
+const TAMANOS = [1, 0.9, 0.8];   // el engranaje cambia el tamaño del marco
+let tam = 0;
+function botones(w,h){
+  const u = h/1080;
+  g.fillStyle='#000'; g.strokeStyle='#fff'; g.lineCap='butt';
+  g.lineWidth=5*u;                       // línea del medio
+  g.beginPath(); g.moveTo(w/2,h*0.605); g.lineTo(w/2,h); g.stroke();
+  g.lineWidth=7*u;                       // X
+  const x=146*u, y=58*u, k=19*u;
+  g.beginPath(); g.moveTo(x-k,y-k); g.lineTo(x+k,y+k); g.moveTo(x+k,y-k); g.lineTo(x-k,y+k); g.stroke();
+  const ex=w-60*u;                       // engranaje
+  g.lineWidth=14*u; g.beginPath(); g.arc(ex,y,16*u,0,7); g.stroke();
+  g.lineWidth=12*u;
+  for(let i=0;i<8;i++){
+    const t=i*Math.PI/4;
+    g.beginPath(); g.moveTo(ex+Math.cos(t)*18*u,y+Math.sin(t)*18*u);
+    g.lineTo(ex+Math.cos(t)*29*u,y+Math.sin(t)*29*u); g.stroke();
+  }
+}
+function dibujarOjo(cx,cy,lado,ojo){
+  const W = lado, H = lado, x0 = cx-lado/2, y0 = cy-lado/2;
+  const f = lado*0.75;
+  const P = c => [cx + (c[0]-ojo)*f/-c[2], cy - c[1]*f/-c[2], f/-c[2]];
+  const linea = (a,b,col,ancho) => {
+    if(a[2]>-0.1 || b[2]>-0.1) return;
+    const p=P(a), q=P(b);
+    g.strokeStyle=col; g.lineWidth=ancho;
+    g.beginPath(); g.moveTo(p[0],p[1]); g.lineTo(q[0],q[1]); g.stroke();
+  };
+  g.save(); marco(cx,cy,lado/2); g.clip();
+  g.fillStyle='#101830'; g.fillRect(x0-lado*.1,y0-lado*.1,lado*1.2,lado*1.2);
+
+  // piso
+  for(let i=-10;i<=10;i+=2) for(let j=-10;j<10;j+=1){
+    linea(aCam([i,-1.6,j]), aCam([i,-1.6,j+1]), '#3949ab', 1);
+    linea(aCam([j,-1.6,i]), aCam([j+1,-1.6,i]), '#3949ab', 1);
+  }
+
+  // globos, de lejos a cerca
+  globos.map(b => ({b, c:aCam([b.x,b.y,b.z])}))
+    .filter(o => o.c[2] < -0.3).sort((a,b) => a.c[2]-b.c[2])
+    .forEach(({b,c}) => {
+      const p = P(c), r = b.r*p[2];
+      g.strokeStyle='#ccc'; g.lineWidth=2;
+      g.beginPath(); g.moveTo(p[0],p[1]+r); g.quadraticCurveTo(p[0]+r*.4,p[1]+r*1.5,p[0],p[1]+r*2); g.stroke();
+      g.fillStyle=b.color; g.beginPath(); g.arc(p[0],p[1],r*1.12,0,7); g.fill();
+      g.drawImage(cara,p[0]-r,p[1]-r,r*2,r*2);
+    });
+
+  confeti.forEach(q => {
+    const c = aCam([q.x,q.y,q.z]); if(c[2]>-0.3) return;
+    const p = P(c), s = 0.07*p[2];
+    g.fillStyle=q.color; g.fillRect(p[0],p[1],s,s);
+  });
+
+  // pistolas de juguete (fijas a la cabeza)
+  const mira = objetivo ? aCam([objetivo.x,objetivo.y,objetivo.z]) : [0,0,-5];
+  [-1,1].forEach(lado => {
+    const atras = [lado*0.32,-0.30,-0.62];
+    const d = mira.map((v,i) => v-atras[i]), n = Math.hypot(...d);
+    const boca = atras.map((v,i) => v + d[i]/n*0.38);
+    const p = P(atras), q = P(boca);
+    g.lineCap='round';
+    linea(atras, [atras[0]+lado*0.02,atras[1]-0.17,atras[2]+0.04], '#e65100', 0.07*p[2]);
+    linea(atras, boca, '#ff9800', 0.085*p[2]);
+    linea(atras.map((v,i)=>(v+boca[i])/2), boca, '#29b6f6', 0.05*q[2]);
+    g.fillStyle='#ffeb3b'; g.beginPath(); g.arc(q[0],q[1],0.025*q[2],0,7); g.fill();
+    rayos.forEach(r => linea(boca, r.fin, '#80ffff', 6));
+  });
+
+  // mira y círculo de carga
+  const prof = objetivo ? -mira[2] : 5;
+  const m = P([0,0,-prof]), rr = f*0.045;
+  g.fillStyle='#fff'; g.beginPath(); g.arc(m[0],m[1],3,0,7); g.fill();
+  g.lineWidth=2; g.strokeStyle='rgba(255,255,255,.35)';
+  g.beginPath(); g.arc(m[0],m[1],rr,0,7); g.stroke();
+  if(carga>0){
+    g.lineWidth=7; g.strokeStyle='#00e676';
+    g.beginPath(); g.arc(m[0],m[1],rr,-Math.PI/2,-Math.PI/2+carga*Math.PI*2); g.stroke();
+  }
+
+  g.fillStyle='#fff'; g.textAlign='center'; g.font=`bold ${f*0.07}px sans-serif`;
+  const marcador = P([0,0.42,-1.5]);
+  g.fillText('Puntos: '+puntos, marcador[0], marcador[1]);
+  const texto = aviso();
+  if(texto){
+    g.font=`bold ${f*0.045}px sans-serif`; g.fillStyle='#ffeb3b';
+    texto.forEach((linea,i) => g.fillText(linea, cx, cy+f*(0.14+i*0.07), W*0.95));
+  }
+
+  // flecha hacia el globo más cercano cuando no hay ninguno a la vista
+  const vistos = globos.map(b => aCam([b.x,b.y,b.z]));
+  if(!vistos.some(c => c[2]<0 && Math.abs(c[0]/c[2])*f < W/2 && Math.abs(c[1]/c[2])*f < H/2)){
+    const giro = c => Math.atan2(c[0],-c[2]);
+    const c = vistos.sort((a,b) => Math.abs(giro(a))-Math.abs(giro(b)))[0];
+    g.fillStyle='#ffeb3b'; g.font=`bold ${f*0.14}px sans-serif`;
+    g.fillText(giro(c)<0 ? '◀' : '▶', cx+Math.sign(giro(c))*W*0.3, cy);
+  }
+  g.restore();
+}
+
+function bucle(ms){
+  const t = ms/1000, dt = Math.min(0.05, t-antes); antes = t;
+  const w = Math.round(innerWidth*devicePixelRatio), h = Math.round(innerHeight*devicePixelRatio);
+  if(cv.width!==w || cv.height!==h){ cv.width=w; cv.height=h; }
+  actualizarCamara();
+  actualizar(dt,t);
+  g.fillStyle='#000'; g.fillRect(0,0,w,h);
+  const lado = Math.min(h*0.85, w*0.385) * TAMANOS[tam];
+  const sep = Math.min(w*0.2015, lado*0.55);   // del centro de la pantalla al de cada ojo
+  dibujarOjo(w/2-sep, h*0.525, lado, -OJOS/2);
+  dibujarOjo(w/2+sep, h*0.525, lado, OJOS/2);
+  botones(w,h);
+  cuadro = requestAnimationFrame(bucle);
+}
+
+setTimeout(() => $('estado').textContent = sensor
+  ? '✅ Sensor de movimiento detectado'
+  : '⚠️ Aún no se detecta el sensor. Abre el juego desde un enlace https.', 1500);
+
+let cuadro = 0;
+function salir(){
+  cancelAnimationFrame(cuadro);
+  toque = null; cv.style.display='none'; $('menu').style.display='';
+  if(document.fullscreenElement) document.exitFullscreen();
+}
+
+$('jugar').onclick = async () => {
+  audio = new (window.AudioContext || window.webkitAudioContext)();
+  try{ // iPhone pide permiso para el sensor
+    if(window.DeviceOrientationEvent && DeviceOrientationEvent.requestPermission)
+      await DeviceOrientationEvent.requestPermission();
+  }catch(e){}
+  try{ await document.documentElement.requestFullscreen(); }catch(e){}
+  try{ await screen.orientation.lock('landscape'); }catch(e){}
+  try{ await navigator.wakeLock.request('screen'); }catch(e){}
+  $('menu').style.display='none'; cv.style.display='block';
+  globos = Array.from({length:CANTIDAD}, (_,i) => nuevoGlobo(i*Math.PI*2/CANTIDAD));
+  inicio = performance.now();
+  // esperar a que el celular esté acomodado antes de centrar la vista
+  setTimeout(() => yaw0 = null, 3000);
+  puntos = 0; objetivo = null; carga = 0;
+  cuadro = requestAnimationFrame(bucle);
+};
+</script>
+</body>
+</html>
